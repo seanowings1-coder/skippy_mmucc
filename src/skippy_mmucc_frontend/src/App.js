@@ -5,6 +5,7 @@ import { Document, Packer, Paragraph, TextRun, HeadingLevel } from 'docx';
 import { idlFactory } from 'declarations/skippy_mmucc_backend/skippy_mmucc_backend.did.js';
 import { canisterId as BACKEND_CANISTER_ID } from 'declarations/skippy_mmucc_backend';
 import { voiceIdAvailable, loadStoredVoiceprint, deleteVoiceprint, enrollVoice, startRecognition } from './voiceId.js';
+import { RECALL_TOP_K, indexText, isRecallQuestion, isWorthRemembering, recallThreshold, stripTone } from './recall.js';
 
 // Deliberately @dfinity/auth-client, not the newer @icp-sdk/auth: every
 // self-hosted Internet Identity build (checked across releases from
@@ -1587,6 +1588,7 @@ class App {
         console.error(`[Skippy] post-login setup: item ${i} failed independently:`, r.reason);
       }
     });
+    this.#indexMemoriesInBackground(); // not awaited: recall catching up must never delay login
     this.#render();
   };
 
@@ -2886,6 +2888,30 @@ class App {
     }
   };
 
+  // Long-term recall: embeds archived exchanges that have no index yet, in small batches. Runs
+  // after login and every few turns. Interrupted or failed batches are simply picked up next time.
+  #indexingMemories = false;
+  #indexMemoriesInBackground = async () => {
+    if (this.#indexingMemories || this.guestMode) return;
+    this.#indexingMemories = true;
+    try {
+      for (;;) {
+        const batch = await this.backendActor.list_unindexed_memories(32);
+        if (batch.length === 0) break;
+        const keep = batch.filter((m) => isWorthRemembering(m.user_text));
+        const vectors = keep.length > 0 ? await this.#embed(keep.map(indexText)) : [];
+        if (vectors.length !== keep.length) throw new Error('embedding count mismatch');
+        const byId = new Map(keep.map((m, i) => [m.id, vectors[i]]));
+        const done = await this.backendActor.index_memories(batch.map((m) => [m.id, byId.get(m.id) || []]));
+        if (done === 0) break; // nothing stored: stop rather than loop forever
+      }
+    } catch (err) {
+      console.error('[Skippy recall] indexing paused until next time:', err);
+    } finally {
+      this.#indexingMemories = false;
+    }
+  };
+
   // Pillar 19 — the "Critic Loop." Stand-in trigger for "post-mission
   // debrief" until that's a real dedicated feature (confirmed 2026-06-22):
   // fires whenever a workspace is archived OR deleted, i.e. whenever a chat
@@ -3687,6 +3713,7 @@ class App {
     if (this.turnsSinceFactExtraction >= FACT_EXTRACTION_INTERVAL) {
       this.turnsSinceFactExtraction = 0;
       this.#extractFactsInBackground();
+      this.#indexMemoriesInBackground();
     }
   }
 
@@ -4307,6 +4334,8 @@ class App {
     // Loop's permission-ask) in one round trip with one visible status, not
     // a second hidden network hop the user can't see.
     let ragContext = [];
+    let memoryContext = [];
+    let memoryAsked = false; // he was asked to remember something, and the search really ran
     let webContext = null;
     let ragMiss = false;
     let effectiveText = text;
@@ -4374,12 +4403,30 @@ class App {
         // distinctive multi-word technical term, e.g. "Flintlock Protocol")
         // inherently needs 2+ co-occurring words to mean anything; a lone
         // common word matching somewhere in a large corpus is not signal.
-        const [scored, keywordHits] = await Promise.all([
+        // Recall runs alongside the manual search, so it adds no waiting. Skipped when speed is
+        // the point, and when someone else is being addressed: these are the user's own
+        // conversations. A failure just means no memories this turn.
+        const minScore =
+          mode === 'tactical' || mode === 'focus' || this.activeRosterProfile ? null : recallThreshold(text);
+        const [scored, keywordHits, recalled] = await Promise.all([
           this.backendActor.search_similar_chunks(embedding, TOP_K),
           queryStems.length > 1
             ? this.backendActor.search_manuals_by_keyword(queryStems)
             : Promise.resolve([]),
+          minScore === null
+            ? Promise.resolve([])
+            : this.backendActor.search_memories(embedding, RECALL_TOP_K, minScore).catch((err) => {
+                console.error('[Skippy recall] search failed:', err);
+                return null;
+              }),
         ]);
+        memoryAsked = minScore !== null && recalled !== null && isRecallQuestion(text);
+        memoryContext = (recalled || []).map((m) => ({
+          date: new Date(Number(m.timestamp / 1_000_000n)).toDateString(),
+          userText: m.user_text.slice(0, 500),
+          reply: stripTone(m.reply).slice(0, 500),
+        }));
+        console.log('[Skippy recall]', minScore, JSON.stringify((recalled || []).map((m) => m.score.toFixed(2))));
         // Stringified rather than passed as a live object — DevTools collapses
         // object/array args into clickable "{...}" refs that don't survive a
         // plain-text copy-paste out of the console, which lost the actual score
@@ -4496,6 +4543,8 @@ class App {
           mode,
           brain,
           ragContext,
+          memoryContext,
+          memoryAsked,
           webContext,
           ragMiss: ragMiss && !webContext,
           karaokeDeclined,

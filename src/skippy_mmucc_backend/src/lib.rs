@@ -231,6 +231,19 @@ pub struct LongTermLogEntry {
     pub role: String,
     pub content: String,
     pub timestamp: u64,
+    /// Recall index, set on the user half of each exchange and covering both halves.
+    /// None = not indexed yet; Some(empty) = looked at and not worth recalling.
+    pub embedding: Option<Vec<f32>>,
+}
+
+/// One archived exchange (what was said, what Skippy answered) for recall.
+#[derive(CandidType, Deserialize, Clone, Debug)]
+pub struct RecalledExchange {
+    pub id: u64,
+    pub user_text: String,
+    pub reply: String,
+    pub timestamp: u64,
+    pub score: f32,
 }
 
 impl Storable for LongTermLogEntry {
@@ -1533,6 +1546,7 @@ fn archive_to_long_term_log(owner: Principal, workspace_id: u64, messages: Vec<M
                     role: msg.role,
                     content: msg.content,
                     timestamp: msg.timestamp,
+                    embedding: None,
                 },
             );
         }
@@ -1558,8 +1572,112 @@ fn get_long_term_log(workspace_id: u64) -> Vec<LongTermLogEntry> {
             .iter()
             .map(|entry| entry.value().clone())
             .filter(|entry| entry.owner == caller && entry.workspace_id == workspace_id)
+            // The index is large and no reader wants it; leaving it in would hit the reply size cap.
+            .map(|entry| LongTermLogEntry { embedding: None, ..entry })
             .collect()
     })
+}
+
+/// How many archived messages recall looks back over, newest first. Keeps the scan well inside
+/// the query instruction limit however long the log grows.
+const RECALL_SCAN_LIMIT: usize = 6_000;
+
+/// Walks the caller's archived exchanges newest first. append_turn always stores a user message
+/// and its reply together, so a pair is two neighbours with one timestamp. Only exchanges whose
+/// workspace still exists are visited: deleting a workspace must make Skippy forget it.
+fn for_each_exchange(caller: Principal, mut visit: impl FnMut(&LongTermLogEntry, &LongTermLogEntry) -> bool) {
+    let live: Vec<u64> = WORKSPACES.with(|w| {
+        w.borrow().iter().filter(|e| e.value().owner == caller).map(|e| *e.key()).collect()
+    });
+    LONG_TERM_LOG.with(|log| {
+        let log = log.borrow();
+        let mut reply: Option<LongTermLogEntry> = None;
+        for entry in log.iter().rev().take(RECALL_SCAN_LIMIT) {
+            let entry = entry.value();
+            if entry.owner != caller || !live.contains(&entry.workspace_id) {
+                continue;
+            }
+            if entry.role == "assistant" {
+                reply = Some(entry);
+            } else if let Some(r) = reply.take() {
+                if r.timestamp == entry.timestamp
+                    && r.workspace_id == entry.workspace_id
+                    && !visit(&entry, &r)
+                {
+                    return;
+                }
+            }
+        }
+    })
+}
+
+fn to_memory(user: &LongTermLogEntry, reply: &LongTermLogEntry, score: f32) -> RecalledExchange {
+    RecalledExchange {
+        id: user.id,
+        user_text: user.content.clone(),
+        reply: reply.content.clone(),
+        timestamp: user.timestamp,
+        score,
+    }
+}
+
+/// Exchanges the frontend still has to embed (the canister cannot call the embedding model).
+#[query]
+fn list_unindexed_memories(limit: u32) -> Vec<RecalledExchange> {
+    let caller = assert_whitelisted();
+    let limit = limit.min(200) as usize;
+    let mut out = Vec::new();
+    if limit > 0 {
+        for_each_exchange(caller, |user, reply| {
+            if user.embedding.is_none() {
+                out.push(to_memory(user, reply, 0.0));
+            }
+            out.len() < limit
+        });
+    }
+    out
+}
+
+/// Stores recall vectors, normalized like manual sections so search is a plain dot product.
+/// An empty vector marks an exchange as not worth recalling. Entries that are not the caller's
+/// are skipped.
+#[update]
+fn index_memories(items: Vec<(u64, Vec<f32>)>) -> u32 {
+    let caller = assert_whitelisted();
+    LONG_TERM_LOG.with(|log| {
+        let mut log = log.borrow_mut();
+        let mut done = 0;
+        for (id, embedding) in items {
+            let Some(mut entry) = log.get(&id) else { continue };
+            if entry.owner != caller {
+                continue;
+            }
+            entry.embedding = Some(if embedding.is_empty() { embedding } else { normalize(embedding) });
+            log.insert(id, entry);
+            done += 1;
+        }
+        done
+    })
+}
+
+/// Recall: the caller's own archived exchanges closest in meaning to the query.
+#[query]
+fn search_memories(query_embedding: Vec<f32>, top_k: u32, min_score: f32) -> Vec<RecalledExchange> {
+    let caller = assert_whitelisted();
+    let query = normalize(query_embedding);
+    let mut hits = Vec::new();
+    for_each_exchange(caller, |user, reply| {
+        if let Some(e) = user.embedding.as_ref().filter(|e| !e.is_empty() && e.len() == query.len()) {
+            let score = e.iter().zip(query.iter()).map(|(a, b)| a * b).sum::<f32>();
+            if score >= min_score {
+                hits.push(to_memory(user, reply, score));
+            }
+        }
+        true
+    });
+    hits.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+    hits.truncate(top_k.min(10) as usize);
+    hits
 }
 
 /// Async Janitor support: swaps a previously-stored assistant message's
