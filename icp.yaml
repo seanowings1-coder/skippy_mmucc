@@ -1,0 +1,17 @@
+# icp-cli config (replaces dfx.json for mainnet). Deploy with scripts/deploy-mainnet.sh, not bare
+# `icp deploy`: the backend needs its whitelist arguments, which stay in the gitignored .env.
+canisters:
+  - name: skippy_mmucc_backend
+    recipe:
+      type: "@dfinity/rust@v3.4.0"
+      configuration:
+        package: skippy_mmucc_backend
+        candid: src/skippy_mmucc_backend/skippy_mmucc_backend.did
+
+  - name: skippy_mmucc_frontend
+    recipe:
+      type: "@dfinity/asset-canister@v2.2.1"
+      configuration:
+        dir: src/skippy_mmucc_frontend/dist
+        build:
+          - cd src/skippy_mmucc_frontend && npx tsc && npx vite build

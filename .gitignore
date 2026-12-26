@@ -25,3 +25,6 @@ dist/
 
 # environment variables
 .env
+
+# icp-cli: keep data/ (mainnet canister IDs), ignore the cache
+.icp/cache/
