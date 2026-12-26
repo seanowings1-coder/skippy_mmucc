@@ -1898,6 +1898,15 @@ fn get_cycle_balance() -> u64 {
     ic_cdk::api::canister_cycle_balance() as u64
 }
 
+/// Low-fuel alert feed: cycles left ABOVE the freezing reserve (0 = about to
+/// freeze). Deliberately not whitelisted, like `validate_session`: the proxy
+/// calls anonymously, and its alert must work when nobody is logged in.
+/// Exposes one number and nothing about either user.
+#[query]
+fn get_spendable_cycles() -> u64 {
+    u64::try_from(ic_cdk::api::canister_liquid_cycle_balance()).unwrap_or(u64::MAX)
+}
+
 /// Pillar 15 (Sovereign Guest Lockout) — the frontend's Guest Mode unlock
 /// gate. Deliberately just assert_whitelisted() wrapped in a dedicated name
 /// rather than a new auth mechanism: the real security boundary is the

@@ -213,6 +213,7 @@ service : (principal, principal, principal) -> {
     "delete_emergency": (nat64) -> ();
 
     "get_cycle_balance": () -> (nat64) query;
+    "get_spendable_cycles": () -> (nat64) query;
 
     "verify_unlock": () -> (bool) query;
 

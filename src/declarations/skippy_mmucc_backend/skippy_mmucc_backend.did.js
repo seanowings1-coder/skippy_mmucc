@@ -209,6 +209,7 @@ export const idlFactory = ({ IDL }) => {
         ['query'],
       ),
     'get_cycle_balance' : IDL.Func([], [IDL.Nat64], ['query']),
+    'get_spendable_cycles' : IDL.Func([], [IDL.Nat64], ['query']),
     'get_history' : IDL.Func([IDL.Nat64], [IDL.Vec(Message)], ['query']),
     'get_long_term_log' : IDL.Func(
         [IDL.Nat64],

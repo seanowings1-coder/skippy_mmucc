@@ -195,6 +195,7 @@ export interface _SERVICE {
     [] | [Uint8Array | number[]]
   >,
   'get_cycle_balance' : ActorMethod<[], bigint>,
+  'get_spendable_cycles' : ActorMethod<[], bigint>,
   'get_history' : ActorMethod<[bigint], Array<Message>>,
   'get_long_term_log' : ActorMethod<[bigint], Array<LongTermLogEntry>>,
   'get_manual_section' : ActorMethod<[bigint], [] | [DocumentSection]>,
