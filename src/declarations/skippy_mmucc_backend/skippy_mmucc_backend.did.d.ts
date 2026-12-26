@@ -104,6 +104,7 @@ export interface Message {
   'role' : string,
   'compressed' : [] | [boolean],
   'timestamp' : bigint,
+  'embedding' : [] | [Array<number>],
 }
 export interface NewChunk {
   'title' : string,
@@ -197,6 +198,7 @@ export interface _SERVICE {
   'delete_manual_section' : ActorMethod<[bigint], boolean>,
   'delete_roster_profile' : ActorMethod<[bigint], undefined>,
   'delete_workspace' : ActorMethod<[bigint], undefined>,
+  'forget_deleted_workspaces' : ActorMethod<[], number>,
   'get_artifact' : ActorMethod<[bigint], [] | [GeneratedArtifact]>,
   'get_artifact_chunk' : ActorMethod<
     [bigint, number],
@@ -241,7 +243,7 @@ export interface _SERVICE {
     Array<DocumentSection>
   >,
   'search_memories' : ActorMethod<
-    [Array<number>, number, number],
+    [Array<number>, number, number, [] | [bigint]],
     Array<RecalledExchange>
   >,
   'search_similar_chunks' : ActorMethod<

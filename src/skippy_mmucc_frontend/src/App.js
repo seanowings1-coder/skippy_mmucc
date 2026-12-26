@@ -2831,21 +2831,17 @@ class App {
     await this.#switchWorkspace(id);
   };
 
+  // "Save to Skippy's memory": closes the conversation but keeps all of it, searchable by recall.
   #archiveActiveWorkspace = async () => {
-    if (this.workspaces.filter((w) => 'Active' in w.status).length <= 1) {
-      window.alert("That's your only active workspace — create or restore another one first.");
-      return;
-    }
-    // Captured before switching away — #switchWorkspace below overwrites
+    // Captured before switching away — #loadWorkspaces below overwrites
     // this.history with the next active workspace's, so the Critic Loop
     // (Pillar 19) needs its own copy of what's actually closing.
     const closingHistory = this.history;
     const workspaceId = this.activeWorkspaceId;
     await this.backendActor.archive_workspace(workspaceId);
-    this.workspaces = await this.backendActor.list_my_workspaces();
-    const nextActive = this.workspaces.find((w) => 'Active' in w.status);
-    await this.#switchWorkspace(nextActive.id);
+    await this.#loadWorkspaces(); // opens a fresh workspace if that was the last active one
     this.#resolveCriticLoop(workspaceId, closingHistory);
+    this.#indexMemoriesInBackground();
   };
 
   // Shared by archive AND delete (2026-07-19) — both are real "this
@@ -2891,11 +2887,17 @@ class App {
   // Long-term recall: embeds archived exchanges that have no index yet, in small batches. Runs
   // after login and every few turns. Interrupted or failed batches are simply picked up next time.
   #indexingMemories = false;
+  #clearedDeletedLeftovers = false;
   #indexMemoriesInBackground = async () => {
     if (this.#indexingMemories || this.guestMode) return;
     this.#indexingMemories = true;
     try {
-      for (;;) {
+      if (!this.#clearedDeletedLeftovers) {
+        await this.backendActor.forget_deleted_workspaces();
+        this.#clearedDeletedLeftovers = true;
+      }
+      // Bounded so a batch that never clears can't loop forever; the rest waits for next time.
+      for (let round = 0; round < 50; round++) {
         const batch = await this.backendActor.list_unindexed_memories(32);
         if (batch.length === 0) break;
         const keep = batch.filter((m) => isWorthRemembering(m.user_text));
@@ -2945,7 +2947,7 @@ class App {
   #deleteActiveWorkspaceForever = async () => {
     if (
       !window.confirm(
-        'Permanently delete this workspace and all its history? Export first if you want a copy — this cannot be undone.',
+        "Permanently delete this conversation? Skippy will forget all of it, and this cannot be undone. To keep it, cancel and use Save to Skippy's memory instead.",
       )
     ) {
       return;
@@ -2959,6 +2961,13 @@ class App {
     await this.#resolveCriticLoop(workspaceId, closingHistory);
     await this.backendActor.delete_workspace(workspaceId);
     await this.#loadWorkspaces();
+  };
+
+  #deleteSavedWorkspace = async (id, name) => {
+    if (!window.confirm(`Permanently delete "${name}"? Skippy will forget all of it, and this cannot be undone.`)) return;
+    await this.backendActor.delete_workspace(id);
+    this.workspaces = await this.backendActor.list_my_workspaces();
+    this.#render();
   };
 
   #activeWorkspace = () => this.workspaces.find((w) => w.id === this.activeWorkspaceId);
@@ -4415,7 +4424,7 @@ class App {
             : Promise.resolve([]),
           minScore === null
             ? Promise.resolve([])
-            : this.backendActor.search_memories(embedding, RECALL_TOP_K, minScore).catch((err) => {
+            : this.backendActor.search_memories(embedding, RECALL_TOP_K, minScore, [this.activeWorkspaceId]).catch((err) => {
                 console.error('[Skippy recall] search failed:', err);
                 return null;
               }),
@@ -6294,7 +6303,7 @@ class App {
           ${this.workspaces.some((w) => 'Archived' in w.status) && !this.guestMode
             ? html`
                 <details class="archived-workspaces">
-                  <summary>Archived workspaces</summary>
+                  <summary>Saved in Skippy's memory</summary>
                   <ul>
                     ${this.workspaces
                       .filter((w) => 'Archived' in w.status)
@@ -6302,7 +6311,8 @@ class App {
                         (w) => html`
                           <li>
                             ${w.name}
-                            <button @click=${() => this.#restoreWorkspace(w.id)}>Restore</button>
+                            <button @click=${() => this.#restoreWorkspace(w.id)}>Reopen</button>
+                            <button @click=${() => this.#deleteSavedWorkspace(w.id, w.name)}>Delete forever</button>
                           </li>
                         `,
                       )}
@@ -6314,29 +6324,34 @@ class App {
           ${!this.guestMode ? html`
             <details class="workspace-manage">
               <summary>Manage workspace</summary>
-              <button @click=${this.#archiveActiveWorkspace}>Archive</button>
+              <button
+                title="Closes this conversation. Skippy keeps all of it and can bring it up later."
+                @click=${this.#archiveActiveWorkspace}
+              >
+                🧠 Save to Skippy's memory
+              </button>
               <button @click=${this.#exportWorkspace} ?disabled=${this.history.length === 0}>
                 Export (.md)
               </button>
               <button
-                title="Keep this export in Skippy's memory (canister storage, not just a download)"
+                title="Keep this export with your saved files (canister storage, not just a download)"
                 @click=${this.#saveWorkspaceExportToMemory}
                 ?disabled=${this.history.length === 0}
               >
-                🗂 Save Export to Memory
+                🗂 Save Export to files
               </button>
               <button @click=${this.#generateProjectBrief} ?disabled=${this.history.length === 0}>
                 Generate Project Brief
               </button>
               <button
-                title="Keep the last generated brief in Skippy's memory (canister storage, not just a download)"
+                title="Keep the last generated brief with your saved files (canister storage, not just a download)"
                 @click=${this.#saveProjectBriefToMemory}
                 ?disabled=${!this.lastProjectBrief}
               >
-                🗂 Save Brief to Memory
+                🗂 Save Brief to files
               </button>
               <button @click=${this.#deleteActiveWorkspaceForever}>Delete forever</button>
-              <label style="display:block;margin-top:0.5em;font-size:0.85em;opacity:0.8;" title="Applies to the next Archive or Delete forever click on this workspace, whichever happens first">
+              <label style="display:block;margin-top:0.5em;font-size:0.85em;opacity:0.8;" title="Applies to the next Save to memory or Delete forever click on this workspace, whichever happens first">
                 <input
                   type="checkbox"
                   ?checked=${this.feedSkippyPersonality}

@@ -189,6 +189,8 @@ pub struct Message {
     /// is indistinguishable from a real reply and gets fed to the LLM (and
     /// rendered on screen) as literal in-character dialogue.
     pub compressed: Option<bool>,
+    /// Recall index, same meaning as LongTermLogEntry.embedding; moves there with the message.
+    pub embedding: Option<Vec<f32>>,
 }
 
 #[derive(CandidType, Deserialize, Clone, Debug, Default)]
@@ -1491,6 +1493,29 @@ fn delete_workspace(workspace_id: u64) {
     HISTORY.with(|h| {
         h.borrow_mut().remove(&HistoryKey { principal: caller, workspace_id });
     });
+    // Deleted means gone: this used to leave everything past the 40-message window behind.
+    forget_log_entries(|e| e.owner == caller && e.workspace_id == workspace_id);
+}
+
+fn forget_log_entries(matches: impl Fn(&LongTermLogEntry) -> bool) -> u32 {
+    LONG_TERM_LOG.with(|log| {
+        let mut log = log.borrow_mut();
+        let ids: Vec<u64> = log.iter().filter(|e| matches(&e.value())).map(|e| *e.key()).collect();
+        for id in &ids {
+            log.remove(id);
+        }
+        ids.len() as u32
+    })
+}
+
+/// Clears the caller's own messages left over from workspaces they deleted before
+/// delete_workspace cleaned up after itself. Finds nothing once that has been done.
+#[update]
+fn forget_deleted_workspaces() -> u32 {
+    let caller = assert_whitelisted();
+    forget_log_entries(|e| {
+        e.owner == caller && WORKSPACES.with(|w| !w.borrow().contains_key(&e.workspace_id))
+    })
 }
 
 /// Appends one user/assistant turn to the caller's rolling conversation
@@ -1516,8 +1541,8 @@ fn append_turn(workspace_id: u64, user_text: String, assistant_text: String) -> 
     HISTORY.with(|h| {
         let mut h = h.borrow_mut();
         let mut history = h.get(&key).unwrap_or_default();
-        history.messages.push(Message { role: "user".to_string(), content: user_text, timestamp: now, compressed: None });
-        history.messages.push(Message { role: "assistant".to_string(), content: assistant_text, timestamp: now, compressed: None });
+        history.messages.push(Message { role: "user".to_string(), content: user_text, timestamp: now, compressed: None, embedding: None });
+        history.messages.push(Message { role: "assistant".to_string(), content: assistant_text, timestamp: now, compressed: None, embedding: None });
         if history.messages.len() > MAX_HISTORY_MESSAGES {
             let excess = history.messages.len() - MAX_HISTORY_MESSAGES;
             let drained: Vec<Message> = history.messages.drain(0..excess).collect();
@@ -1546,7 +1571,7 @@ fn archive_to_long_term_log(owner: Principal, workspace_id: u64, messages: Vec<M
                     role: msg.role,
                     content: msg.content,
                     timestamp: msg.timestamp,
-                    embedding: None,
+                    embedding: msg.embedding,
                 },
             );
         }
@@ -1589,6 +1614,30 @@ fn for_each_exchange(caller: Principal, mut visit: impl FnMut(&LongTermLogEntry,
     let live: Vec<u64> = WORKSPACES.with(|w| {
         w.borrow().iter().filter(|e| e.value().owner == caller).map(|e| *e.key()).collect()
     });
+    // Conversations still in their 40-message window first. They have no counter id, so their
+    // timestamp stands in for one (see HISTORY_ID_FLOOR).
+    for workspace_id in live.iter().rev() {
+        let key = HistoryKey { principal: caller, workspace_id: *workspace_id };
+        let Some(history) = HISTORY.with(|h| h.borrow().get(&key)) else { continue };
+        let entry = |m: &Message| LongTermLogEntry {
+            id: m.timestamp,
+            owner: caller,
+            workspace_id: *workspace_id,
+            role: m.role.clone(),
+            content: m.content.clone(),
+            timestamp: m.timestamp,
+            embedding: m.embedding.clone(),
+        };
+        for pair in history.messages.rchunks_exact(2) {
+            if pair[0].role == "user"
+                && pair[1].role == "assistant"
+                && pair[0].timestamp == pair[1].timestamp
+                && !visit(&entry(&pair[0]), &entry(&pair[1]))
+            {
+                return;
+            }
+        }
+    }
     LONG_TERM_LOG.with(|log| {
         let log = log.borrow();
         let mut reply: Option<LongTermLogEntry> = None;
@@ -1610,6 +1659,10 @@ fn for_each_exchange(caller: Principal, mut visit: impl FnMut(&LongTermLogEntry,
         }
     })
 }
+
+/// Ids at or above this are nanosecond timestamps of messages still in HISTORY; real ids come
+/// from the NEXT_ID counter and stay far below it.
+const HISTORY_ID_FLOOR: u64 = 1 << 60;
 
 fn to_memory(user: &LongTermLogEntry, reply: &LongTermLogEntry, score: f32) -> RecalledExchange {
     RecalledExchange {
@@ -1644,29 +1697,68 @@ fn list_unindexed_memories(limit: u32) -> Vec<RecalledExchange> {
 #[update]
 fn index_memories(items: Vec<(u64, Vec<f32>)>) -> u32 {
     let caller = assert_whitelisted();
+    let mut done = 0;
+    let mut in_history: HashMap<u64, Vec<f32>> = HashMap::new();
     LONG_TERM_LOG.with(|log| {
         let mut log = log.borrow_mut();
-        let mut done = 0;
         for (id, embedding) in items {
+            let embedding = if embedding.is_empty() { embedding } else { normalize(embedding) };
+            if id >= HISTORY_ID_FLOOR {
+                in_history.insert(id, embedding);
+                continue;
+            }
             let Some(mut entry) = log.get(&id) else { continue };
             if entry.owner != caller {
                 continue;
             }
-            entry.embedding = Some(if embedding.is_empty() { embedding } else { normalize(embedding) });
+            entry.embedding = Some(embedding);
             log.insert(id, entry);
             done += 1;
         }
-        done
-    })
+    });
+    if in_history.is_empty() {
+        return done;
+    }
+    HISTORY.with(|h| {
+        let mut h = h.borrow_mut();
+        let mine: Vec<HistoryKey> =
+            h.iter().filter(|e| e.key().principal == caller).map(|e| e.key().clone()).collect();
+        for key in mine {
+            let Some(mut history) = h.get(&key) else { continue };
+            let mut changed = false;
+            for m in history.messages.iter_mut().filter(|m| m.role == "user") {
+                // get, not remove: two exchanges can share a timestamp, and one left unindexed
+                // would be handed out again forever.
+                if let Some(embedding) = in_history.get(&m.timestamp) {
+                    m.embedding = Some(embedding.clone());
+                    changed = true;
+                    done += 1;
+                }
+            }
+            if changed {
+                h.insert(key, history);
+            }
+        }
+    });
+    done
 }
 
 /// Recall: the caller's own archived exchanges closest in meaning to the query.
 #[query]
-fn search_memories(query_embedding: Vec<f32>, top_k: u32, min_score: f32) -> Vec<RecalledExchange> {
+fn search_memories(
+    query_embedding: Vec<f32>,
+    top_k: u32,
+    min_score: f32,
+    current_workspace: Option<u64>,
+) -> Vec<RecalledExchange> {
     let caller = assert_whitelisted();
     let query = normalize(query_embedding);
     let mut hits = Vec::new();
     for_each_exchange(caller, |user, reply| {
+        // The open conversation's recent messages are already in front of him.
+        if user.id >= HISTORY_ID_FLOOR && Some(user.workspace_id) == current_workspace {
+            return true;
+        }
         if let Some(e) = user.embedding.as_ref().filter(|e| !e.is_empty() && e.len() == query.len()) {
             let score = e.iter().zip(query.iter()).map(|(a, b)| a * b).sum::<f32>();
             if score >= min_score {
@@ -1713,7 +1805,11 @@ fn get_history(workspace_id: u64) -> Vec<Message> {
     let caller = assert_whitelisted();
     assert_workspace_owner(caller, workspace_id);
     let key = HistoryKey { principal: caller, workspace_id };
-    HISTORY.with(|h| h.borrow().get(&key).map(|history| history.messages).unwrap_or_default())
+    let mut messages = HISTORY.with(|h| h.borrow().get(&key).map(|history| history.messages).unwrap_or_default());
+    for m in &mut messages {
+        m.embedding = None; // large, and no reader of the conversation wants it
+    }
+    messages
 }
 
 #[update]
@@ -1724,6 +1820,7 @@ fn purge_history(workspace_id: u64) {
     HISTORY.with(|h| {
         h.borrow_mut().remove(&key);
     });
+    forget_log_entries(|e| e.owner == caller && e.workspace_id == workspace_id);
 }
 
 /// Each user sets their own display name/voice — no `principal` argument,

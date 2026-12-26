@@ -22,6 +22,7 @@ export const idlFactory = ({ IDL }) => {
     'role' : IDL.Text,
     'compressed' : IDL.Opt(IDL.Bool),
     'timestamp' : IDL.Nat64,
+    'embedding' : IDL.Opt(IDL.Vec(IDL.Float32)),
   });
   const LongTermLogEntry = IDL.Record({
     'id' : IDL.Nat64,
@@ -206,6 +207,7 @@ export const idlFactory = ({ IDL }) => {
     'delete_manual_section' : IDL.Func([IDL.Nat64], [IDL.Bool], []),
     'delete_roster_profile' : IDL.Func([IDL.Nat64], [], []),
     'delete_workspace' : IDL.Func([IDL.Nat64], [], []),
+    'forget_deleted_workspaces' : IDL.Func([], [IDL.Nat32], []),
     'get_artifact' : IDL.Func(
         [IDL.Nat64],
         [IDL.Opt(GeneratedArtifact)],
@@ -313,7 +315,7 @@ export const idlFactory = ({ IDL }) => {
         ['query'],
       ),
     'search_memories' : IDL.Func(
-        [IDL.Vec(IDL.Float32), IDL.Nat32, IDL.Float32],
+        [IDL.Vec(IDL.Float32), IDL.Nat32, IDL.Float32, IDL.Opt(IDL.Nat64)],
         [IDL.Vec(RecalledExchange)],
         ['query'],
       ),

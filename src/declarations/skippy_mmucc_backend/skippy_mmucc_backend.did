@@ -25,6 +25,7 @@ type Message = record {
     content : text;
     timestamp : nat64;
     compressed : opt bool;
+    embedding : opt vec float32;
 };
 
 type PersonaProfile = record {
@@ -203,8 +204,9 @@ service : (principal, principal, principal) -> {
     // 40-message rolling window land here instead of being discarded.
     "get_long_term_log": (nat64) -> (vec LongTermLogEntry) query;
     "list_unindexed_memories": (nat32) -> (vec RecalledExchange) query;
+    "forget_deleted_workspaces": () -> (nat32);
     "index_memories": (vec record { nat64; vec float32 }) -> (nat32);
-    "search_memories": (vec float32, nat32, float32) -> (vec RecalledExchange) query;
+    "search_memories": (vec float32, nat32, float32, opt nat64) -> (vec RecalledExchange) query;
 
     "set_persona_profile": (text, text) -> ();
     "get_my_persona_profile": () -> (opt PersonaProfile) query;
