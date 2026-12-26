@@ -11,7 +11,7 @@ type Memory = VirtualMemory<DefaultMemoryImpl>;
 
 // Manual excerpts can run long (full sections of a reference manual), so give
 // Storable a generous bound rather than the structures' default of a few hundred bytes.
-const MAX_DOCUMENT_SECTION_SIZE: u32 = 1_000_000;
+const BUCKET_PAGES: u16 = 16;
 
 const MANUAL_SECTIONS_MEMORY_ID: MemoryId = MemoryId::new(0);
 const NEXT_ID_MEMORY_ID: MemoryId = MemoryId::new(1);
@@ -80,7 +80,6 @@ const MAX_HISTORY_MESSAGES: usize = 40;
 
 // Generous bound since this holds up to MAX_HISTORY_MESSAGES whole messages
 // per Principal, not one row like DocumentSection.
-const MAX_HISTORY_SIZE: u32 = 200_000;
 
 // Pillar 22 (Generated Artifacts) — max size of ONE chunk, enforced in
 // append_artifact_chunk. The real constraint is the IC's own hard cap on a
@@ -150,10 +149,9 @@ impl Storable for DocumentSection {
         Decode!(bytes.as_ref(), Self).unwrap()
     }
 
-    const BOUND: Bound = Bound::Bounded {
-        max_size: MAX_DOCUMENT_SECTION_SIZE,
-        is_fixed_size: false,
-    };
+    // Unbounded on purpose: a Bounded max_size is RESERVED for every slot, so rare
+    // big records made small ones cost the maximum (2.4 GB held for 56 MB of data).
+    const BOUND: Bound = Bound::Unbounded;
 }
 
 /// One chunk of an uploaded document, embedding already computed by the proxy
@@ -211,10 +209,9 @@ impl Storable for ConversationHistory {
         Decode!(bytes.as_ref(), Self).unwrap()
     }
 
-    const BOUND: Bound = Bound::Bounded {
-        max_size: MAX_HISTORY_SIZE,
-        is_fixed_size: false,
-    };
+    // Unbounded on purpose: a Bounded max_size is RESERVED for every slot, so rare
+    // big records made small ones cost the maximum (2.4 GB held for 56 MB of data).
+    const BOUND: Bound = Bound::Unbounded;
 }
 
 /// Pillar 24 (Long-Term Memory) — one message that aged out of a workspace's
@@ -249,13 +246,9 @@ impl Storable for LongTermLogEntry {
         Decode!(bytes.as_ref(), Self).unwrap()
     }
 
-    const BOUND: Bound = Bound::Bounded {
-        // Generous enough for a raw uncompressed turn (the occasional case
-        // where the Janitor hadn't compressed it yet at drain time) — most
-        // entries are a compressed one-liner and far smaller than this.
-        max_size: 50_000,
-        is_fixed_size: false,
-    };
+    // Unbounded on purpose: a Bounded max_size is RESERVED for every slot, so rare
+    // big records made small ones cost the maximum (2.4 GB held for 56 MB of data).
+    const BOUND: Bound = Bound::Unbounded;
 }
 
 /// Composite key for `HISTORY` (Pillar 10) — each Principal can now have many
@@ -456,14 +449,9 @@ impl Storable for EmergencyAudioChunk {
         Decode!(bytes.as_ref(), Self).unwrap()
     }
 
-    const BOUND: Bound = Bound::Bounded {
-        // A few seconds of compressed (e.g. Opus/WebM) audio comfortably
-        // fits well under 1MB; well clear of the 2MB IC message cap that's
-        // exactly why this is chunked+finalized periodically rather than
-        // streamed straight through, per Pillar 1's existing reasoning.
-        max_size: 1_000_000,
-        is_fixed_size: false,
-    };
+    // Unbounded on purpose: a Bounded max_size is RESERVED for every slot, so rare
+    // big records made small ones cost the maximum (2.4 GB held for 56 MB of data).
+    const BOUND: Bound = Bound::Unbounded;
 }
 
 /// Pillar 22 (Generated Artifacts) — anything Skippy creates (karaoke songs,
@@ -511,12 +499,8 @@ impl Storable for GeneratedArtifact {
         Decode!(bytes.as_ref(), Self).unwrap()
     }
 
-    const BOUND: Bound = Bound::Bounded {
-        // No longer needs to fit a whole blob (data is empty for anything
-        // chunked) — just the metadata fields plus Candid overhead.
-        max_size: 2_000,
-        is_fixed_size: false,
-    };
+    // Unbounded: artifacts saved before chunking still hold their whole blob inline.
+    const BOUND: Bound = Bound::Unbounded;
 }
 
 /// Metadata-only view of a GeneratedArtifact, returned by `list_my_artifacts`
@@ -586,11 +570,9 @@ impl Storable for ArtifactChunk {
         Decode!(bytes.as_ref(), Self).unwrap()
     }
 
-    const BOUND: Bound = Bound::Bounded {
-        // MAX_ARTIFACT_CHUNK_SIZE (~1.8MB) plus Candid encoding overhead.
-        max_size: 2_000_000,
-        is_fixed_size: false,
-    };
+    // Unbounded on purpose: a Bounded max_size is RESERVED for every slot, so rare
+    // big records made small ones cost the maximum (2.4 GB held for 56 MB of data).
+    const BOUND: Bound = Bound::Unbounded;
 }
 
 /// Pillar 23 (Contacts) — a durable per-owner address book so a voice
@@ -841,7 +823,9 @@ pub struct SessionInfo {
 
 thread_local! {
     static MEMORY_MANAGER: RefCell<MemoryManager<DefaultMemoryImpl>> =
-        RefCell::new(MemoryManager::init(DefaultMemoryImpl::default()));
+        // 1 MiB buckets, not the 8 MiB default: each of the 19 stores holds at least one.
+        // Only applies to fresh memory; existing memory keeps the size it was made with.
+        RefCell::new(MemoryManager::init_with_bucket_size(DefaultMemoryImpl::default(), BUCKET_PAGES));
 
     static MANUAL_SECTIONS: RefCell<StableBTreeMap<u64, DocumentSection, Memory>> =
         RefCell::new(StableBTreeMap::init(
@@ -2285,3 +2269,6 @@ fn delete_known_fact(id: u64) {
     assert_known_fact_owner(caller, id);
     KNOWN_FACTS.with(|f| f.borrow_mut().remove(&id));
 }
+
+#[cfg(test)]
+mod compact;
