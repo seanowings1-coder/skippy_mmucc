@@ -22,6 +22,7 @@ export const idlFactory = ({ IDL }) => {
     'role' : IDL.Text,
     'compressed' : IDL.Opt(IDL.Bool),
     'timestamp' : IDL.Nat64,
+    'embedding' : IDL.Opt(IDL.Vec(IDL.Float32)),
   });
   const LongTermLogEntry = IDL.Record({
     'id' : IDL.Nat64,
@@ -30,6 +31,7 @@ export const idlFactory = ({ IDL }) => {
     'owner' : IDL.Principal,
     'role' : IDL.Text,
     'timestamp' : IDL.Nat64,
+    'embedding' : IDL.Opt(IDL.Vec(IDL.Float32)),
   });
   const DocumentSection = IDL.Record({
     'id' : IDL.Nat64,
@@ -121,6 +123,13 @@ export const idlFactory = ({ IDL }) => {
     'associated_manuals' : IDL.Opt(IDL.Vec(IDL.Text)),
     'scratchpad' : IDL.Opt(IDL.Text),
   });
+  const RecalledExchange = IDL.Record({
+    'id' : IDL.Nat64,
+    'user_text' : IDL.Text,
+    'score' : IDL.Float32,
+    'timestamp' : IDL.Nat64,
+    'reply' : IDL.Text,
+  });
   const CourierMessage = IDL.Record({
     'id' : IDL.Nat64,
     'content' : IDL.Text,
@@ -198,6 +207,7 @@ export const idlFactory = ({ IDL }) => {
     'delete_manual_section' : IDL.Func([IDL.Nat64], [IDL.Bool], []),
     'delete_roster_profile' : IDL.Func([IDL.Nat64], [], []),
     'delete_workspace' : IDL.Func([IDL.Nat64], [], []),
+    'forget_deleted_workspaces' : IDL.Func([], [IDL.Nat32], []),
     'get_artifact' : IDL.Func(
         [IDL.Nat64],
         [IDL.Opt(GeneratedArtifact)],
@@ -209,7 +219,6 @@ export const idlFactory = ({ IDL }) => {
         ['query'],
       ),
     'get_cycle_balance' : IDL.Func([], [IDL.Nat64], ['query']),
-    'get_spendable_cycles' : IDL.Func([], [IDL.Nat64], ['query']),
     'get_history' : IDL.Func([IDL.Nat64], [IDL.Vec(Message)], ['query']),
     'get_long_term_log' : IDL.Func(
         [IDL.Nat64],
@@ -232,7 +241,13 @@ export const idlFactory = ({ IDL }) => {
         [IDL.Principal, IDL.Nat, IDL.Nat, IDL.Nat],
         ['query'],
       ),
+    'get_spendable_cycles' : IDL.Func([], [IDL.Nat64], ['query']),
     'greet' : IDL.Func([IDL.Text], [IDL.Text], ['query']),
+    'index_memories' : IDL.Func(
+        [IDL.Vec(IDL.Tuple(IDL.Nat64, IDL.Vec(IDL.Float32)))],
+        [IDL.Nat32],
+        [],
+      ),
     'list_all_emergencies' : IDL.Func([], [IDL.Vec(EmergencyEvent)], ['query']),
     'list_emergency_audio_chunks' : IDL.Func(
         [IDL.Nat64],
@@ -257,6 +272,11 @@ export const idlFactory = ({ IDL }) => {
     'list_sections_by_manual' : IDL.Func(
         [IDL.Text],
         [IDL.Vec(DocumentSection)],
+        ['query'],
+      ),
+    'list_unindexed_memories' : IDL.Func(
+        [IDL.Nat32],
+        [IDL.Vec(RecalledExchange)],
         ['query'],
       ),
     'login' : IDL.Func(
@@ -292,6 +312,11 @@ export const idlFactory = ({ IDL }) => {
     'search_manuals_by_keyword' : IDL.Func(
         [IDL.Vec(IDL.Text)],
         [IDL.Vec(DocumentSection)],
+        ['query'],
+      ),
+    'search_memories' : IDL.Func(
+        [IDL.Vec(IDL.Float32), IDL.Nat32, IDL.Float32, IDL.Opt(IDL.Nat64)],
+        [IDL.Vec(RecalledExchange)],
         ['query'],
       ),
     'search_similar_chunks' : IDL.Func(

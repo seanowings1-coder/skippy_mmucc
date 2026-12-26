@@ -5,6 +5,7 @@ import { Document, Packer, Paragraph, TextRun, HeadingLevel } from 'docx';
 import { idlFactory } from 'declarations/skippy_mmucc_backend/skippy_mmucc_backend.did.js';
 import { canisterId as BACKEND_CANISTER_ID } from 'declarations/skippy_mmucc_backend';
 import { voiceIdAvailable, loadStoredVoiceprint, deleteVoiceprint, enrollVoice, startRecognition } from './voiceId.js';
+import { RECALL_TOP_K, indexText, isRecallQuestion, isWorthRemembering, recallThreshold, stripTone } from './recall.js';
 
 // Deliberately @dfinity/auth-client, not the newer @icp-sdk/auth: every
 // self-hosted Internet Identity build (checked across releases from
@@ -1587,6 +1588,7 @@ class App {
         console.error(`[Skippy] post-login setup: item ${i} failed independently:`, r.reason);
       }
     });
+    this.#indexMemoriesInBackground(); // not awaited: recall catching up must never delay login
     this.#render();
   };
 
@@ -2829,21 +2831,17 @@ class App {
     await this.#switchWorkspace(id);
   };
 
+  // "Save to Skippy's memory": closes the conversation but keeps all of it, searchable by recall.
   #archiveActiveWorkspace = async () => {
-    if (this.workspaces.filter((w) => 'Active' in w.status).length <= 1) {
-      window.alert("That's your only active workspace — create or restore another one first.");
-      return;
-    }
-    // Captured before switching away — #switchWorkspace below overwrites
+    // Captured before switching away — #loadWorkspaces below overwrites
     // this.history with the next active workspace's, so the Critic Loop
     // (Pillar 19) needs its own copy of what's actually closing.
     const closingHistory = this.history;
     const workspaceId = this.activeWorkspaceId;
     await this.backendActor.archive_workspace(workspaceId);
-    this.workspaces = await this.backendActor.list_my_workspaces();
-    const nextActive = this.workspaces.find((w) => 'Active' in w.status);
-    await this.#switchWorkspace(nextActive.id);
+    await this.#loadWorkspaces(); // opens a fresh workspace if that was the last active one
     this.#resolveCriticLoop(workspaceId, closingHistory);
+    this.#indexMemoriesInBackground();
   };
 
   // Shared by archive AND delete (2026-07-19) — both are real "this
@@ -2886,6 +2884,36 @@ class App {
     }
   };
 
+  // Long-term recall: embeds archived exchanges that have no index yet, in small batches. Runs
+  // after login and every few turns. Interrupted or failed batches are simply picked up next time.
+  #indexingMemories = false;
+  #clearedDeletedLeftovers = false;
+  #indexMemoriesInBackground = async () => {
+    if (this.#indexingMemories || this.guestMode) return;
+    this.#indexingMemories = true;
+    try {
+      if (!this.#clearedDeletedLeftovers) {
+        await this.backendActor.forget_deleted_workspaces();
+        this.#clearedDeletedLeftovers = true;
+      }
+      // Bounded so a batch that never clears can't loop forever; the rest waits for next time.
+      for (let round = 0; round < 50; round++) {
+        const batch = await this.backendActor.list_unindexed_memories(32);
+        if (batch.length === 0) break;
+        const keep = batch.filter((m) => isWorthRemembering(m.user_text));
+        const vectors = keep.length > 0 ? await this.#embed(keep.map(indexText)) : [];
+        if (vectors.length !== keep.length) throw new Error('embedding count mismatch');
+        const byId = new Map(keep.map((m, i) => [m.id, vectors[i]]));
+        const done = await this.backendActor.index_memories(batch.map((m) => [m.id, byId.get(m.id) || []]));
+        if (done === 0) break; // nothing stored: stop rather than loop forever
+      }
+    } catch (err) {
+      console.error('[Skippy recall] indexing paused until next time:', err);
+    } finally {
+      this.#indexingMemories = false;
+    }
+  };
+
   // Pillar 19 — the "Critic Loop." Stand-in trigger for "post-mission
   // debrief" until that's a real dedicated feature (confirmed 2026-06-22):
   // fires whenever a workspace is archived OR deleted, i.e. whenever a chat
@@ -2919,7 +2947,7 @@ class App {
   #deleteActiveWorkspaceForever = async () => {
     if (
       !window.confirm(
-        'Permanently delete this workspace and all its history? Export first if you want a copy — this cannot be undone.',
+        "Permanently delete this conversation? Skippy will forget all of it, and this cannot be undone. To keep it, cancel and use Save to Skippy's memory instead.",
       )
     ) {
       return;
@@ -2933,6 +2961,13 @@ class App {
     await this.#resolveCriticLoop(workspaceId, closingHistory);
     await this.backendActor.delete_workspace(workspaceId);
     await this.#loadWorkspaces();
+  };
+
+  #deleteSavedWorkspace = async (id, name) => {
+    if (!window.confirm(`Permanently delete "${name}"? Skippy will forget all of it, and this cannot be undone.`)) return;
+    await this.backendActor.delete_workspace(id);
+    this.workspaces = await this.backendActor.list_my_workspaces();
+    this.#render();
   };
 
   #activeWorkspace = () => this.workspaces.find((w) => w.id === this.activeWorkspaceId);
@@ -3687,6 +3722,7 @@ class App {
     if (this.turnsSinceFactExtraction >= FACT_EXTRACTION_INTERVAL) {
       this.turnsSinceFactExtraction = 0;
       this.#extractFactsInBackground();
+      this.#indexMemoriesInBackground();
     }
   }
 
@@ -4307,6 +4343,8 @@ class App {
     // Loop's permission-ask) in one round trip with one visible status, not
     // a second hidden network hop the user can't see.
     let ragContext = [];
+    let memoryContext = [];
+    let memoryAsked = false; // he was asked to remember something, and the search really ran
     let webContext = null;
     let ragMiss = false;
     let effectiveText = text;
@@ -4374,12 +4412,30 @@ class App {
         // distinctive multi-word technical term, e.g. "Flintlock Protocol")
         // inherently needs 2+ co-occurring words to mean anything; a lone
         // common word matching somewhere in a large corpus is not signal.
-        const [scored, keywordHits] = await Promise.all([
+        // Recall runs alongside the manual search, so it adds no waiting. Skipped when speed is
+        // the point, and when someone else is being addressed: these are the user's own
+        // conversations. A failure just means no memories this turn.
+        const minScore =
+          mode === 'tactical' || mode === 'focus' || this.activeRosterProfile ? null : recallThreshold(text);
+        const [scored, keywordHits, recalled] = await Promise.all([
           this.backendActor.search_similar_chunks(embedding, TOP_K),
           queryStems.length > 1
             ? this.backendActor.search_manuals_by_keyword(queryStems)
             : Promise.resolve([]),
+          minScore === null
+            ? Promise.resolve([])
+            : this.backendActor.search_memories(embedding, RECALL_TOP_K, minScore, [this.activeWorkspaceId]).catch((err) => {
+                console.error('[Skippy recall] search failed:', err);
+                return null;
+              }),
         ]);
+        memoryAsked = minScore !== null && recalled !== null && isRecallQuestion(text);
+        memoryContext = (recalled || []).map((m) => ({
+          date: new Date(Number(m.timestamp / 1_000_000n)).toDateString(),
+          userText: m.user_text.slice(0, 500),
+          reply: stripTone(m.reply).slice(0, 500),
+        }));
+        console.log('[Skippy recall]', minScore, JSON.stringify((recalled || []).map((m) => m.score.toFixed(2))));
         // Stringified rather than passed as a live object — DevTools collapses
         // object/array args into clickable "{...}" refs that don't survive a
         // plain-text copy-paste out of the console, which lost the actual score
@@ -4496,6 +4552,8 @@ class App {
           mode,
           brain,
           ragContext,
+          memoryContext,
+          memoryAsked,
           webContext,
           ragMiss: ragMiss && !webContext,
           karaokeDeclined,
@@ -6245,7 +6303,7 @@ class App {
           ${this.workspaces.some((w) => 'Archived' in w.status) && !this.guestMode
             ? html`
                 <details class="archived-workspaces">
-                  <summary>Archived workspaces</summary>
+                  <summary>Saved in Skippy's memory</summary>
                   <ul>
                     ${this.workspaces
                       .filter((w) => 'Archived' in w.status)
@@ -6253,7 +6311,8 @@ class App {
                         (w) => html`
                           <li>
                             ${w.name}
-                            <button @click=${() => this.#restoreWorkspace(w.id)}>Restore</button>
+                            <button @click=${() => this.#restoreWorkspace(w.id)}>Reopen</button>
+                            <button @click=${() => this.#deleteSavedWorkspace(w.id, w.name)}>Delete forever</button>
                           </li>
                         `,
                       )}
@@ -6265,29 +6324,34 @@ class App {
           ${!this.guestMode ? html`
             <details class="workspace-manage">
               <summary>Manage workspace</summary>
-              <button @click=${this.#archiveActiveWorkspace}>Archive</button>
+              <button
+                title="Closes this conversation. Skippy keeps all of it and can bring it up later."
+                @click=${this.#archiveActiveWorkspace}
+              >
+                🧠 Save to Skippy's memory
+              </button>
               <button @click=${this.#exportWorkspace} ?disabled=${this.history.length === 0}>
                 Export (.md)
               </button>
               <button
-                title="Keep this export in Skippy's memory (canister storage, not just a download)"
+                title="Keep this export with your saved files (canister storage, not just a download)"
                 @click=${this.#saveWorkspaceExportToMemory}
                 ?disabled=${this.history.length === 0}
               >
-                🗂 Save Export to Memory
+                🗂 Save Export to files
               </button>
               <button @click=${this.#generateProjectBrief} ?disabled=${this.history.length === 0}>
                 Generate Project Brief
               </button>
               <button
-                title="Keep the last generated brief in Skippy's memory (canister storage, not just a download)"
+                title="Keep the last generated brief with your saved files (canister storage, not just a download)"
                 @click=${this.#saveProjectBriefToMemory}
                 ?disabled=${!this.lastProjectBrief}
               >
-                🗂 Save Brief to Memory
+                🗂 Save Brief to files
               </button>
               <button @click=${this.#deleteActiveWorkspaceForever}>Delete forever</button>
-              <label style="display:block;margin-top:0.5em;font-size:0.85em;opacity:0.8;" title="Applies to the next Archive or Delete forever click on this workspace, whichever happens first">
+              <label style="display:block;margin-top:0.5em;font-size:0.85em;opacity:0.8;" title="Applies to the next Save to memory or Delete forever click on this workspace, whichever happens first">
                 <input
                   type="checkbox"
                   ?checked=${this.feedSkippyPersonality}

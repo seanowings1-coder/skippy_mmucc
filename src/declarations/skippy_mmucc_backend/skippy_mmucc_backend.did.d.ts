@@ -97,12 +97,14 @@ export interface LongTermLogEntry {
   'owner' : Principal,
   'role' : string,
   'timestamp' : bigint,
+  'embedding' : [] | [Array<number>],
 }
 export interface Message {
   'content' : string,
   'role' : string,
   'compressed' : [] | [boolean],
   'timestamp' : bigint,
+  'embedding' : [] | [Array<number>],
 }
 export interface NewChunk {
   'title' : string,
@@ -113,6 +115,13 @@ export interface NewChunk {
 export interface PersonaProfile {
   'name' : [] | [string],
   'voice_id' : [] | [string],
+}
+export interface RecalledExchange {
+  'id' : bigint,
+  'user_text' : string,
+  'score' : number,
+  'timestamp' : bigint,
+  'reply' : string,
 }
 export interface RosterProfile {
   'id' : bigint,
@@ -189,20 +198,22 @@ export interface _SERVICE {
   'delete_manual_section' : ActorMethod<[bigint], boolean>,
   'delete_roster_profile' : ActorMethod<[bigint], undefined>,
   'delete_workspace' : ActorMethod<[bigint], undefined>,
+  'forget_deleted_workspaces' : ActorMethod<[], number>,
   'get_artifact' : ActorMethod<[bigint], [] | [GeneratedArtifact]>,
   'get_artifact_chunk' : ActorMethod<
     [bigint, number],
     [] | [Uint8Array | number[]]
   >,
   'get_cycle_balance' : ActorMethod<[], bigint>,
-  'get_spendable_cycles' : ActorMethod<[], bigint>,
   'get_history' : ActorMethod<[bigint], Array<Message>>,
   'get_long_term_log' : ActorMethod<[bigint], Array<LongTermLogEntry>>,
   'get_manual_section' : ActorMethod<[bigint], [] | [DocumentSection]>,
   'get_my_evolution_profile' : ActorMethod<[], EvolutionProfile>,
   'get_my_persona_profile' : ActorMethod<[], [] | [PersonaProfile]>,
   'get_pump_config' : ActorMethod<[], [Principal, bigint, bigint, bigint]>,
+  'get_spendable_cycles' : ActorMethod<[], bigint>,
   'greet' : ActorMethod<[string], string>,
+  'index_memories' : ActorMethod<[Array<[bigint, Array<number>]>], number>,
   'list_all_emergencies' : ActorMethod<[], Array<EmergencyEvent>>,
   'list_emergency_audio_chunks' : ActorMethod<
     [bigint],
@@ -216,6 +227,7 @@ export interface _SERVICE {
   'list_my_roster_profiles' : ActorMethod<[], Array<RosterProfile>>,
   'list_my_workspaces' : ActorMethod<[], Array<Workspace>>,
   'list_sections_by_manual' : ActorMethod<[string], Array<DocumentSection>>,
+  'list_unindexed_memories' : ActorMethod<[number], Array<RecalledExchange>>,
   'login' : ActorMethod<[], { 'Ok' : string } | { 'Err' : string }>,
   'manual_category_map' : ActorMethod<[], Array<[string, string]>>,
   'mark_critic_loop_resolved' : ActorMethod<[bigint], undefined>,
@@ -229,6 +241,10 @@ export interface _SERVICE {
   'search_manuals_by_keyword' : ActorMethod<
     [Array<string>],
     Array<DocumentSection>
+  >,
+  'search_memories' : ActorMethod<
+    [Array<number>, number, number, [] | [bigint]],
+    Array<RecalledExchange>
   >,
   'search_similar_chunks' : ActorMethod<
     [Array<number>, number],
